@@ -1,0 +1,33 @@
+name: pancake-retention
+# Rolls PancakeSwap raw rounds older than 7 full UTC days into pancake_daily_rollup, then deletes only those raw pancake rows.
+# OFF until the repo variable PANCAKE_INGEST_ENABLED is exactly "1". Runs only on the always-on DB.
+on:
+  schedule:
+    - cron: "40 7 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Count only, change nothing"
+        type: boolean
+        default: true
+concurrency:
+  group: pancake-retention
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    if: ${{ vars.PANCAKE_INGEST_ENABLED == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+      PANCAKE_INGEST_ENABLED: ${{ vars.PANCAKE_INGEST_ENABLED }}
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install "psycopg[binary]>=3.2"
+      - run: python pancake_retention.py

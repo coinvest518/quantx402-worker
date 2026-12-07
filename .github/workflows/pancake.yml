@@ -1,0 +1,40 @@
+name: pancake
+# Data bank ingest: PancakeSwap Prediction rounds (public BNB Chain contract, free public RPC, no key). INTERNAL INPUT ONLY.
+# OFF until switched on: the job runs only when the repo variable PANCAKE_INGEST_ENABLED is exactly "1" (Settings > Variables).
+# Scheduled workflows run only from the default branch, so on a feature branch this file does nothing until merged.
+on:
+  schedule:
+    - cron: "23 * * * *"   # hourly; each run re-reads the last 36 rounds (~3 h) so a missed run leaves no gap; writes are upserts
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Read and map only, no DB write"
+        type: boolean
+        default: true
+concurrency:
+  group: pancake
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    if: ${{ vars.PANCAKE_INGEST_ENABLED == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}   # always-on DB only; the script refuses the core DB
+      PANCAKE_INGEST_ENABLED: ${{ vars.PANCAKE_INGEST_ENABLED }}
+      PANCAKE_ROUNDS: "36"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install requests "psycopg[binary]>=3.2"
+      - name: Ingest rounds (never fails the job)
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            python pancake.py --out /tmp/pancake_rounds.json
+          else
+            python pancake.py --db
+          fi
