@@ -1,0 +1,34 @@
+name: core-retention
+on:
+  schedule:
+    - cron: "35 8 * * *"   # daily, after hot-retention; touches the core DB (Neon) and the archive DB only
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1 = only count what would be archived/cleared"
+        required: false
+        default: "0"
+concurrency:
+  group: core-retention
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      ARCHIVE_DATABASE_URL: ${{ secrets.ARCHIVE_DATABASE_URL }}
+      SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+      PATHS_KEEP_DAYS: "14"
+      CALIB_KEEP_DAYS: "7"
+      CORE_CAP_MB: "800"
+      DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install "psycopg[binary]>=3.2"
+      - run: python core_retention.py
