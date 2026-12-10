@@ -1,0 +1,87 @@
+# Data bank phase 1 schema (migrations 01 and 03) on the always-on DB. Manual only, no schedule.
+# The site repo is private and this workflow has no token for it, so the two SQL files are passed as base64 inputs and each
+# is pinned by sha256 below: any other content is refused. Both files are strictly additive and idempotent.
+# dry_run (default true) runs both files plus the checks in ONE transaction and ends in ROLLBACK.
+name: databank-migrate
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true = run inside a transaction that ends in ROLLBACK; false = commit"
+        type: boolean
+        default: true
+      sql_01_b64:
+        description: "base64 of db/migrations/20261207_01_data_bank_hot.sql (site repo)"
+        type: string
+        required: true
+      sql_03_b64:
+        description: "base64 of db/migrations/20261207_03_pancake_daily_rollup.sql (site repo)"
+        type: string
+        required: true
+permissions: { contents: read }
+concurrency: { group: databank-migrate, cancel-in-progress: false }
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HOT: ${{ secrets.SUPABASE_DATABASE_URL }}
+      DRY: ${{ inputs.dry_run }}
+      B64_01: ${{ inputs.sql_01_b64 }}
+      B64_03: ${{ inputs.sql_03_b64 }}
+      SHA_01: ac0a08b68b627d3ed1bf68e02c46d03f26309f9cc30f1d9bbdcf1d92ea5a453b
+      SHA_03: a19ea06fe6276a9bd67fc770eed405f6830ec290c275c5ab39a04fb18aef756b
+    steps:
+      - name: tools
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null 2>&1
+          sudo apt-get install -y -qq postgresql-client-18 >/dev/null
+      - name: migrate
+        run: |
+          set -euo pipefail
+          export PATH=/usr/lib/postgresql/18/bin:$PATH
+          [ -n "$HOT" ] || { echo "missing secret SUPABASE_DATABASE_URL"; exit 1; }
+          mkdir -p /tmp/mig
+          printf '%s' "$B64_01" | base64 -d > /tmp/mig/01.sql
+          printf '%s' "$B64_03" | base64 -d > /tmp/mig/03.sql
+          [ "$(sha256sum /tmp/mig/01.sql | cut -d' ' -f1)" = "$SHA_01" ] || { echo "file 01 does not match the pinned sha256"; exit 1; }
+          [ "$(sha256sum /tmp/mig/03.sql | cut -d' ' -f1)" = "$SHA_03" ] || { echo "file 03 does not match the pinned sha256"; exit 1; }
+          echo "sql files match pinned sha256"
+          # session connection (DDL): same host, port 5432 instead of the 6543 transaction pooler
+          SESSION=$(python3 -c "import os;print(os.environ['HOT'].replace(':6543/', ':5432/'))")
+          echo "::add-mask::$SESSION"
+          python3 - <<'PY'
+          import os, sys
+          from urllib.parse import urlparse
+          h = (urlparse(os.environ["HOT"]).hostname or "").lower()
+          if "neon.tech" in h or not h:
+              print("refusing: target is not the always-on (non-Neon) database"); sys.exit(1)
+          print("target host is not neon.tech")
+          PY
+          cat > /tmp/mig/verify.sql <<'SQL'
+          \echo == tables, row-level security, anon/authenticated privileges
+          select c.relname as table_name,
+                 c.relrowsecurity as rls_on,
+                 case when exists (select 1 from pg_roles where rolname='anon')
+                      then has_table_privilege('anon', c.oid, 'select,insert,update,delete,truncate,references,trigger') else false end as anon_any_priv,
+                 case when exists (select 1 from pg_roles where rolname='authenticated')
+                      then has_table_privilege('authenticated', c.oid, 'select,insert,update,delete,truncate,references,trigger') else false end as authenticated_any_priv
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+           where n.nspname='public' and c.relkind='r'
+             and c.relname in ('markets','market_outcomes','snapshots','prices','pancake_daily_rollup')
+           order by 1;
+          select count(*) as data_bank_tables_found from pg_class c join pg_namespace n on n.oid=c.relnamespace
+           where n.nspname='public' and c.relkind='r' and c.relname in ('markets','market_outcomes','snapshots','prices','pancake_daily_rollup');
+          select to_regclass('public.prediction_markets') is not null as existing_prediction_markets_untouched;
+          SQL
+          if [ "$DRY" = "true" ]; then
+            echo "== DRY RUN: one transaction, ends in ROLLBACK"
+            { echo "\\set ON_ERROR_STOP 1"; echo "\\echo == before"; echo "select relname from pg_class where relkind='r' and relnamespace='public'::regnamespace and relname in ('markets','market_outcomes','snapshots','prices','pancake_daily_rollup') order by 1;";
+              echo "begin;"; echo "\\i /tmp/mig/01.sql"; echo "\\i /tmp/mig/03.sql"; echo "\\i /tmp/mig/verify.sql"; echo "rollback;";
+              echo "\\echo == after rollback (expect only tables that existed before)"; echo "select relname from pg_class where relkind='r' and relnamespace='public'::regnamespace and relname in ('markets','market_outcomes','snapshots','prices','pancake_daily_rollup') order by 1;"; } > /tmp/mig/run.sql
+          else
+            echo "== APPLY (commit)"
+            { echo "\\set ON_ERROR_STOP 1"; echo "\\echo == before"; echo "select relname from pg_class where relkind='r' and relnamespace='public'::regnamespace and relname in ('markets','market_outcomes','snapshots','prices','pancake_daily_rollup') order by 1;";
+              echo "begin;"; echo "\\i /tmp/mig/01.sql"; echo "\\i /tmp/mig/03.sql"; echo "commit;"; echo "\\i /tmp/mig/verify.sql"; } > /tmp/mig/run.sql
+          fi
+          PGCONNECT_TIMEOUT=20 PGOPTIONS='-c statement_timeout=60000' psql "$SESSION" -X -v ON_ERROR_STOP=1 -f /tmp/mig/run.sql
