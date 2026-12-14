@@ -103,7 +103,13 @@ def main():
                 if asz > ARCH_CAP:
                     print(f"WARNING: archive DB is {asz:.0f} MB > {ARCH_CAP} MB; create a new archive project and point ARCHIVE_DATABASE_URL at it",
                           file=sys.stderr); rc = 1
-            if paths_step(c, a) < 0: rc = 1
+            # Paths archiving paused until the Jan 1 quota reset: it reads ~320 MB/day off core Neon
+            # (4.16 of 5 GB transfer burned by Dec 13). New rows no longer sync paths to core at all
+            # (worker.py SYNC_COLS); this stops the backlog drain from burning the rest of December.
+            from datetime import datetime, timezone
+            if datetime.now(timezone.utc) < datetime(2027, 1, 1, tzinfo=timezone.utc):
+                print("paths archiving paused until 2027-01-01 (Neon transfer cap)")
+            elif paths_step(c, a) < 0: rc = 1
             r = calib_step(c, a)
             if r < 0: rc = 1
             elif r: print(f"deleted {r} calibration_snapshots rows")
