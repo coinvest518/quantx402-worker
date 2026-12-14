@@ -347,15 +347,19 @@ def core_sync_due(h, tfs, force=False, now=None):
     r = h.execute("select count(*) from forecasts where not synced and created_at < now() - make_interval(mins => %s)", (CORE_SYNC_MAX_AGE_MIN,)).fetchone()
     return bool(r and r[0])
 
+SYNC_COLS = [k for k in FCOLS if k != "paths"]  # paths never sync to core: the site never reads stored paths, and the
+# paths JSONB was ~320 MB/day of Neon transfer (83% of the 5 GB free cap by Dec 13). Percentiles + factlist carry the signal.
+
 def sync_core(h, c):
-    """Copy unsynced always-on rows to the core DB with the same ids, then mark them synced and drop their paths there."""
+    """Copy unsynced always-on rows to the core DB with the same ids (paths excluded, stored as []),
+    then mark them synced and drop their paths on the always-on DB."""
     from psycopg.types.json import Jsonb
-    rows = h.execute(f"select id, {', '.join(FCOLS)}, created_at from forecasts where not synced order by id").fetchall()
+    rows = h.execute(f"select id, {', '.join(SYNC_COLS)}, created_at from forecasts where not synced order by id").fetchall()
     n = 0
     for r in rows:
-        vals = [Jsonb(v) if k in JSONB and v is not None else v for k, v in zip(["id"] + FCOLS + ["created_at"], r)]
-        c.execute(f"insert into forecasts (id, {', '.join(FCOLS)}, created_at) overriding system value values ({', '.join(['%s'] * len(vals))}) "
-                  "on conflict do nothing", vals)
+        vals = [Jsonb(v) if k in JSONB and v is not None else v for k, v in zip(["id"] + SYNC_COLS + ["created_at"], r)]
+        c.execute(f"insert into forecasts (id, {', '.join(SYNC_COLS)}, paths, created_at) overriding system value "
+                  f"values ({', '.join(['%s'] * (len(vals) - 1))}, '[]'::jsonb, %s) on conflict do nothing", vals)
         n += 1
     if rows:
         # keep the core identity past the copied ids so any core-side insert (rollback / live off) can't collide
