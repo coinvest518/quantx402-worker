@@ -131,9 +131,6 @@ class Retention(unittest.TestCase):
         self.assertIn("90 days", rules["timeframe = '15m'"]); self.assertIn("240 days", rules["timeframe = '1h'"])
         self.assertFalse(any("1d" in w for t, w in R.NORMAL + R.TIGHT))
 
-if __name__ == "__main__":
-    unittest.main()
-
 class Live(unittest.TestCase):
     def setUp(self):
         import worker; self.w = worker
@@ -153,3 +150,39 @@ class Live(unittest.TestCase):
              mock.patch.object(self.w, "core_sync_due", return_value=False):
             saved, errs = self.w.flush_live([{"symbol": "BTC-USD", "timeframe": "15m", "as_of": "2026-11-02T19:00:00Z", "model": "Kronos-small"}])
         core.assert_not_called(); self.assertEqual(errs, []); self.assertEqual(saved[0][1], 101)
+
+class NeonThrottle(unittest.TestCase):
+    def setUp(self):
+        import worker; self.w = worker
+    def test_paused_window_and_auto_resume(self):
+        from datetime import datetime, timezone
+        at = lambda y, m, d: datetime(y, m, d, tzinfo=timezone.utc)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("CORE_SYNC_FORCE", "CORE_SYNC_PAUSED", "CORE_SYNC_PAUSED_UNTIL"): os.environ.pop(k, None)
+            self.assertFalse(self.w.core_sync_paused(at(2026, 12, 14)))
+            self.assertTrue(self.w.core_sync_paused(at(2026, 12, 15)))
+            self.assertTrue(self.w.core_sync_paused(at(2026, 12, 31)))
+            self.assertFalse(self.w.core_sync_paused(at(2027, 1, 1)))
+    def test_env_overrides(self):
+        from datetime import datetime, timezone
+        at = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        with mock.patch.dict(os.environ, {"CORE_SYNC_FORCE": "1"}):
+            self.assertFalse(self.w.core_sync_paused(at))
+        with mock.patch.dict(os.environ, {"CORE_SYNC_PAUSED": "1"}):
+            self.assertTrue(self.w.core_sync_paused(datetime(2027, 6, 1, tzinfo=timezone.utc)))
+    def test_sync_never_due_while_paused(self):
+        from datetime import datetime, timezone
+        h = mock.MagicMock(); h.execute.return_value.fetchone.return_value = (9,)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("CORE_SYNC_FORCE", "CORE_SYNC_PAUSED", "CORE_SYNC_PAUSED_UNTIL"): os.environ.pop(k, None)
+            self.assertFalse(self.w.core_sync_due(h, ["1h"], force=True, now=datetime(2026, 12, 20, 19, 11, tzinfo=timezone.utc)))
+    def test_flush_live_paused_scores_hot_never_opens_core(self):
+        h = mock.MagicMock(); h.execute.return_value.fetchone.return_value = (101,)
+        with mock.patch.object(self.w, "hot_db", return_value=h), mock.patch.object(self.w, "db") as core, \
+             mock.patch.object(self.w, "core_sync_paused", return_value=True), \
+             mock.patch.object(self.w, "backfill_hot", return_value=2) as bh:
+            saved, errs = self.w.flush_live([{"symbol": "BTC-USD", "timeframe": "1h", "as_of": "2026-12-20T19:00:00Z", "model": "Kronos-small"}])
+        core.assert_not_called(); bh.assert_called_once(); self.assertEqual(errs, [])
+
+if __name__ == "__main__":
+    unittest.main()

@@ -34,6 +34,23 @@ CORE_SYNC_MAX_AGE_MIN = int(E("CORE_SYNC_MAX_AGE_MIN", "50"))
 # CORE_SYNC=defer (stock workflow): never open the core DB from this run. Rows stay unsynced in the always-on DB and the
 # hourly crypto run copies them (and scores their outcomes) inside its usual core window, so this run adds no core wake.
 DEFER_CORE = E("CORE_SYNC") == "defer"
+# Neon throttle (Promise, 2026-12-15): core DB at 4.708 GB of the 5 GB free transfer cap, ~12 MB/h burn,
+# mostly this hourly Supabase -> Neon sync. Pause the sync until 2027-01-01 (auto-resumes): forecasts stay
+# unsynced on the always-on store, crypto outcomes are scored there (forecast_outcomes_hot), and the site
+# merges hot + Neon for track-record/calibration. On resume sync_core copies forecasts AND hot outcomes.
+# Overrides: CORE_SYNC_FORCE=1 resumes now; CORE_SYNC_PAUSED=1 pauses regardless of date;
+# CORE_SYNC_PAUSED_UNTIL=<ISO> moves the resume date. Site mirror: lib/db.ts coreSyncPaused (QX_ prefix).
+CORE_SYNC_PAUSED_FROM = "2026-12-15T00:00:00Z"
+CORE_SYNC_PAUSED_UNTIL_DEFAULT = "2027-01-01T00:00:00Z"
+def core_sync_paused(now=None):
+    if E("CORE_SYNC_FORCE") == "1": return False
+    if E("CORE_SYNC_PAUSED") == "1": return True
+    raw = E("CORE_SYNC_PAUSED_UNTIL") or CORE_SYNC_PAUSED_UNTIL_DEFAULT
+    try: until = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError: until = datetime.fromisoformat(CORE_SYNC_PAUSED_UNTIL_DEFAULT.replace("Z", "+00:00"))
+    if until.tzinfo is None: until = until.replace(tzinfo=timezone.utc)
+    start = datetime.fromisoformat(CORE_SYNC_PAUSED_FROM.replace("Z", "+00:00"))
+    return start <= (now or datetime.now(timezone.utc)) < until
 STRIKE_STEP = {"BTC": 500, "ETH": 25, "SOL": 1}
 DISCLAIMER = "Probabilistic model output for research and education. Not financial advice. Past results do not guarantee future results."
 iso = lambda t: pd.Timestamp(t).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -292,6 +309,31 @@ def backfill(c, h=None):
         n += 1; time.sleep(0.2)
     return n
 
+OUTCOMES_HOT_DDL = ("create table if not exists forecast_outcomes_hot (forecast_id bigint primary key, "
+    "realized_close double precision not null, realized_move_pct real not null, direction_hit boolean not null, "
+    "inside_band_80 boolean not null, checked_at timestamptz not null default now())")
+
+def backfill_hot(h):
+    """Score matured forecasts into the always-on store while the Neon sync is paused (same math as backfill).
+    No FK: synced forecasts are deleted from hot after 3 days, outcomes must survive until resume copies them.
+    Forecasts already synced to Neon but still in the hot 3-day window get a hot outcome too; the site merges
+    by forecast id / synced partition, so nothing double-counts. Older Neon-only rows (1d horizon) wait for resume."""
+    h.execute(OUTCOMES_HOT_DDL)
+    due = h.execute("""select f.id, f.symbol, f.venue, f.horizon_end, f.last_close, f.factlist->>'direction', f.factlist->'expected_range', f.timeframe
+        from forecasts f left join forecast_outcomes_hot o on o.forecast_id = f.id
+        where o.forecast_id is null and f.horizon_end + (case f.timeframe when '15m' then interval '15 minutes' when '4h' then interval '4 hours'
+              when '1d' then interval '1 day' else interval '1 hour' end) <= now()
+        order by f.horizon_end limit 200""").fetchall()
+    n = 0
+    for fid, sym, venue, hend, last, direction, rng, tf in due:
+        rc = realized_close(sym, venue, hend, tf, h)
+        if rc is None: continue
+        hit = (rc > last) if direction == "UP" else (rc < last) if direction == "DOWN" else abs(rc / last - 1) < 0.005
+        h.execute("insert into forecast_outcomes_hot (forecast_id, realized_close, realized_move_pct, direction_hit, inside_band_80) values (%s,%s,%s,%s,%s) on conflict do nothing",
+                  (fid, rc, round((rc / last - 1) * 100, 3), hit, rng[0] <= rc <= rng[1]))
+        n += 1; time.sleep(0.2)
+    return n
+
 def mirror_tracked(c, h):
     """Copy active auto-promoted symbols to the always-on DB so the next run can schedule without waking the core DB."""
     rows = c.execute("select symbol, promoted_at from tracked_symbols where active and asset_class = 'crypto' and origin = 'auto'").fetchall()
@@ -340,8 +382,9 @@ def save_live(h, row):
     return r[0] if r else None
 
 def core_sync_due(h, tfs, force=False, now=None):
-    """Hourly: the run that carries 1h rows, the first quarter of the hour, or anything left unsynced too long."""
-    if DEFER_CORE: return False
+    """Hourly: the run that carries 1h rows, the first quarter of the hour, or anything left unsynced too long.
+    Never while the Neon throttle pause is in effect (see core_sync_paused)."""
+    if DEFER_CORE or core_sync_paused(now): return False
     now = now or datetime.now(timezone.utc)
     if force or "1h" in tfs or now.minute < 15: return True
     r = h.execute("select count(*) from forecasts where not synced and created_at < now() - make_interval(mins => %s)", (CORE_SYNC_MAX_AGE_MIN,)).fetchone()
@@ -365,6 +408,15 @@ def sync_core(h, c):
         # keep the core identity past the copied ids so any core-side insert (rollback / live off) can't collide
         c.execute("select setval(pg_get_serial_sequence('forecasts', 'id'), (select max(id) from forecasts))")
         h.execute("update forecasts set synced = true, paths = '[]'::jsonb where id = any(%s)", ([r[0] for r in rows],))
+    # Resume catch-up: outcomes scored on the always-on store during the pause copy to Neon with their forecasts.
+    try:
+        h.execute(OUTCOMES_HOT_DDL)
+        for o in h.execute("select forecast_id, realized_close, realized_move_pct, direction_hit, inside_band_80 from forecast_outcomes_hot order by forecast_id").fetchall():
+            try:
+                c.execute("insert into outcomes (forecast_id, realized_close, realized_move_pct, direction_hit, inside_band_80) values (%s,%s,%s,%s,%s) on conflict do nothing", o)
+                h.execute("delete from forecast_outcomes_hot where forecast_id = %s", (o[0],))
+            except Exception: pass   # forecast not in core yet: keep the hot row for the next sync
+    except Exception as e: print("hot outcomes copy skipped:", type(e).__name__)
     h.execute("delete from forecasts where synced and as_of < now() - interval '3 days'")
     return n
 
@@ -394,6 +446,15 @@ def flush_live(rows, force_core=False, shard0=True):
                 except Exception as e: errors.append(f"retention: {type(e).__name__}")
             except Exception as e: errors.append(f"core sync: {type(e).__name__}")
             finally: c.close()
+        elif core_sync_paused():
+            # Paused: never open Neon. Strip paths on unsynced rows (site never reads them; sync excludes them
+            # anyway) so the always-on store does not grow ~paths-sized rows for 17 days, keep the 3-day synced
+            # retention, and score matured outcomes into forecast_outcomes_hot so the track record keeps moving.
+            try:
+                h.execute("update forecasts set paths = '[]'::jsonb where not synced and paths <> '[]'::jsonb")
+                h.execute("delete from forecasts where synced and as_of < now() - interval '3 days'")
+                print("core sync: PAUSED until 2027-01-01 (Neon throttle); hot outcomes filled:", backfill_hot(h) if shard0 else "shard>0 skip")
+            except Exception as e: errors.append(f"paused hot scoring: {type(e).__name__}")
         else: print("core sync: not due (core DB left asleep)")
         h.execute("insert into worker_runs (finished_at, ok, symbols_done, error) values (now(), %s, %s, %s)",
                   (not errors, [f"{r['symbol']}:{r['timeframe']}" for r, _ in saved], ("flush: " + "; ".join(errors))[:2000] if errors else None))
@@ -414,6 +475,9 @@ def flush(paths):
         if ok: return 1 if flush_live(rows)[1] else 0
         if DEFER_CORE:
             print("ERROR: CORE_SYNC=defer and the always-on forecasts table is not ready; not waking the core DB", file=sys.stderr)
+            return 1
+        if core_sync_paused():
+            print("ERROR: core sync paused until 2027-01-01 (Neon throttle) and the always-on forecasts table is not ready; not writing to the core DB", file=sys.stderr)
             return 1
         print("WARNING: live mode set but always-on forecasts table not ready; writing to the core DB", file=sys.stderr)
     tfs = sorted({r["timeframe"] for r in rows})
