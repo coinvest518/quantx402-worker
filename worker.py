@@ -469,6 +469,15 @@ def flush(paths):
         with open(p) as fh: rows += [json.loads(l) for l in fh if l.strip()]
     print(f"flush: {len(rows)} rows from {len(paths)} outbox files")
     if DRY or not rows: return 0   # nothing new (second trigger for the same close): leave the core DB asleep
+    if core_sync_paused() and not LIVE:
+        # Hard guard: the pause check below only ran in live mode. With FORECASTS_LIVE off this flush
+        # wrote rows (paths included) straight to Neon. While paused, write hot or refuse.
+        if HOT_DB:
+            try: probe = hot_db(); ok = live_ready(probe); probe.close()
+            except Exception: ok = False
+            if ok: return 1 if flush_live(rows)[1] else 0
+        print("ERROR: core sync paused until 2027-01-01 (Neon throttle) and always-on forecasts table not ready; not writing to the core DB", file=sys.stderr)
+        return 1
     if LIVE:
         try: probe = hot_db(); ok = live_ready(probe); probe.close()
         except Exception: ok = False
@@ -571,6 +580,16 @@ def main():
         return 1 if errors else 0
     if not DRY:
         if split and LIVE and live_ready(h):
+            saved, errs = flush_live([row for _, _, row in pending], force_core=True, shard0=(shard == 0))
+            errors += errs; done += [f"{r['symbol']}:{r['timeframe']}" for r, _ in saved]
+            if run_id is not None:
+                try: h.execute("update worker_runs set finished_at = now(), ok = %s, symbols_done = %s, error = %s where id = %s",
+                               (not errors, done, "; ".join(errors)[:2000] or None, run_id))
+                except Exception: pass
+            h.close()
+            return 1 if errors else 0
+        if split and core_sync_paused():
+            # Paused + not live mode: never open Neon; rows go to the always-on store via flush_live.
             saved, errs = flush_live([row for _, _, row in pending], force_core=True, shard0=(shard == 0))
             errors += errs; done += [f"{r['symbol']}:{r['timeframe']}" for r, _ in saved]
             if run_id is not None:

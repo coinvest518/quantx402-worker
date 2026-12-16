@@ -136,7 +136,22 @@ def wait_for_write_slot():
     wait = ((slot - m) % 60) * 60 - (now % 60)
     if 0 < wait <= 3600: print(f"waiting {int(wait)}s for the write slot"); time.sleep(wait)
 
+def _core_sync_paused():
+    """Neon throttle mirror of worker.py core_sync_paused (2026-12-15 .. 2027-01-01)."""
+    import os
+    from datetime import datetime, timezone
+    if os.environ.get("CORE_SYNC_FORCE") == "1": return False
+    if os.environ.get("CORE_SYNC_PAUSED") == "1": return True
+    raw = os.environ.get("CORE_SYNC_PAUSED_UNTIL") or "2027-01-01T00:00:00Z"
+    try: until = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError: until = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    if until.tzinfo is None: until = until.replace(tzinfo=timezone.utc)
+    return datetime(2026, 12, 15, tzinfo=timezone.utc) <= datetime.now(timezone.utc) < until
+
 def main():
+    # Neon throttle: briefs live on Neon and brief persistence is frozen while paused; reading/writing
+    # rationales here woke Neon hourly (read :12, write held to the next :11 slot). Skip until resume.
+    if _core_sync_paused(): print("core sync paused until 2027-01-01 (Neon throttle): rationale writer skipped"); return 0
     url = os.environ.get("DATABASE_URL")
     if not url: print("DATABASE_URL missing", file=sys.stderr); return 0
     if not os.path.exists(MODEL_PATH): print("rationale model file missing; skipping", file=sys.stderr); return 0
