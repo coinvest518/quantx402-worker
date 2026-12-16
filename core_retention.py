@@ -85,7 +85,22 @@ def calib_step(c, a):
     return c.execute(f"delete {CALIB_EXTRA}", (CALIB_DAYS, CALIB_DAYS)).rowcount
 
 
+def _core_sync_paused():
+    """Neon throttle mirror of worker.py core_sync_paused (2026-12-15 .. 2027-01-01)."""
+    import os
+    from datetime import datetime, timezone
+    if os.environ.get("CORE_SYNC_FORCE") == "1": return False
+    if os.environ.get("CORE_SYNC_PAUSED") == "1": return True
+    raw = os.environ.get("CORE_SYNC_PAUSED_UNTIL") or "2027-01-01T00:00:00Z"
+    try: until = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError: until = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    if until.tzinfo is None: until = until.replace(tzinfo=timezone.utc)
+    return datetime(2026, 12, 15, tzinfo=timezone.utc) <= datetime.now(timezone.utc) < until
+
 def main():
+    # Neon throttle: retention (calibration archive + vacuum) still opened Neon daily while paused.
+    # Core logical size was ~584 MB of 1 GB on 2026-12-15, so skipping until Jan 1 is safe.
+    if _core_sync_paused(): print("core sync paused until 2027-01-01 (Neon throttle): core retention skipped"); return 0
     if not CORE: print("DATABASE_URL unset: nothing to do"); return 0
     if CORE == E("SUPABASE_DATABASE_URL", "") or (ARCH and ARCH == CORE):
         print("refusing: DATABASE_URL must be the core DB, and ARCHIVE_DATABASE_URL a different DB", file=sys.stderr); return 2
